@@ -33,7 +33,23 @@ class Store {
     for (final e in (get('laps.history') as List? ?? [])) (e as Map).cast<String, dynamic>(),
   ];
 
-  static Future<void> saveHistory(List<Map<String, dynamic>> h) => set('laps.history', h.take(200).toList());
+  static Map<String, dynamic> _replays() => (get('laps.replays') as Map?)?.cast<String, dynamic>() ?? {};
+
+  static Map<String, dynamic>? replay(int id) => (_replays()['$id'] as Map?)?.cast<String, dynamic>();
+
+  static Future<void> saveHistory(List<Map<String, dynamic>> h, {Map<String, dynamic>? replay}) async {
+    final kept = h.take(200).toList();
+    final ids = {for (final e in kept) '${e['id']}'};
+    final prior = _replays();
+    final next = <String, dynamic>{
+      if (kept.isNotEmpty && replay != null) '${kept.first['id']}': replay,
+      for (final e in prior.entries)
+        if (ids.contains(e.key) && (replay == null || e.key != '${kept.first['id']}')) e.key: e.value,
+    };
+    final a = set('laps.history', kept);
+    final b = set('laps.replays', next.isEmpty ? null : Map.fromEntries(next.entries.take(3)));
+    await Future.wait([a, b]);
+  }
 
   /// Tracks sensed on earlier runs: where they lie, their shape, which way you ran.
   static List<Map<String, dynamic>> tracks() => [

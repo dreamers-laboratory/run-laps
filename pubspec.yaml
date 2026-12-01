@@ -1,7 +1,7 @@
 name: laps
 description: "run laps: a pencil-drawn GPS lap counter"
 publish_to: 'none'
-version: 1.2.1+4
+version: 1.2.2+5
 
 environment:
   sdk: ^3.13.4

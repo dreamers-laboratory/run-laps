@@ -18,6 +18,11 @@ class Fix {
   final int t; // ms
   final double? spd, spdAcc; // m/s, the chip's Doppler speed when it has one
   const Fix(this.lat, this.lon, this.acc, this.t, {this.spd, this.spdAcc});
+
+  List<num?> toRecord() {
+    double? finite(double? v) => v != null && v.isFinite ? v : null;
+    return [t, finite(lat), finite(lon), finite(acc), finite(spd), finite(spdAcc)];
+  }
 }
 
 /// The fixes near the start, for timing a pass.
@@ -71,6 +76,10 @@ class Run {
   final int lane, t0, defDir;
   final List<Map<String, dynamic>> tracks; // tracks seen before, looked for at the first fix
   final List<List<int>> pauses = []; // [from, to]
+  final List<List<num?>> fixLog = [];
+  bool recordFixes = false, fixLogFromStart = false;
+  int fixLogDropped = 0;
+  Map<String, dynamic>? fixLogSeed;
   Map<String, double>? ref;
   Pt? start, cur, last, prevP, lastSm;
   int prevT = 0, lastSmT = 0, lastFixT = 0, lastLapT, tInBand = 0;
@@ -112,6 +121,12 @@ class Run {
     'lane': lane,
     't0': t0,
     'pauses': pauses,
+    if (recordFixes) ...{
+      'fixLog': fixLog,
+      'fixLogFromStart': fixLogFromStart,
+      'fixLogDropped': fixLogDropped,
+      'fixLogSeed': fixLogSeed,
+    },
     'ref': ref,
     'start': start?.toJson(),
     'since': since,
@@ -151,6 +166,11 @@ class Run {
       ..pauses.addAll([
         for (final p in j['pauses'] as List) [(p[0] as num).toInt(), (p[1] as num).toInt()],
       ])
+      ..recordFixes = true
+      ..fixLogFromStart = j['fixLogFromStart'] == true
+      ..fixLogDropped = i('fixLogDropped') ?? 0
+      ..fixLogSeed = (j['fixLogSeed'] as Map?)?.cast<String, dynamic>()
+      ..fixLog.addAll([for (final f in j['fixLog'] as List? ?? []) (f as List).cast<num?>()])
       ..ref = (j['ref'] as Map?)?.map((k, v) => MapEntry(k as String, (v as num).toDouble()))
       ..start = j['start'] == null ? null : Pt.fromJson(j['start'])
       ..since = d('since')
@@ -287,6 +307,14 @@ bool _jumped(Run r, Pt p, int t) {
 
 /// Feed one fix; returns how many laps it completed.
 int feed(Run r, Fix fix) {
+  if (r.recordFixes) {
+    // Keep rejected readings too, so a replay can try a different cutoff.
+    if (r.fixLog.length < 40000) {
+      r.fixLog.add(fix.toRecord());
+    } else {
+      r.fixLogDropped++;
+    }
+  }
   if (!(fix.acc <= 30)) return 0;
   if (r.ref != null && _jumped(r, _toXY(r.ref!, fix.lat, fix.lon), fix.t)) return 0;
   final first = r.ref == null;
@@ -405,6 +433,8 @@ void _knownTrack(Run r) {
     }
   }
   if (best == null) return;
+  // Only the relevant seed leaves the device; never export the full list of saved tracks.
+  if (r.recordFixes) r.fixLogSeed ??= Map.of(best);
   final c = _centreOf(r, best);
   r.oval = trackOval(best, r.lane);
   r.geo = Geo.centred((best['a'] as num).toDouble(), c.x, c.y);

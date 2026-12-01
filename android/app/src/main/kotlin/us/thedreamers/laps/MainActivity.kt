@@ -1,6 +1,7 @@
 package us.thedreamers.laps
 
 import android.Manifest.permission.WRITE_SECURE_SETTINGS
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.media.AudioAttributes
@@ -11,9 +12,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.util.UUID
 
 class MainActivity : FlutterActivity() {
     private var bell: AudioTrack? = null
@@ -32,9 +36,45 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(null)
                 }
+                "appVersion" -> result.success(appVersion())
+                "shareRunJson" -> {
+                    try {
+                        val name = call.argument<String>("name") ?: error("Missing export name")
+                        val json = call.argument<String>("json") ?: error("Missing export content")
+                        result.success(shareRunJson(name, json))
+                    } catch (e: Exception) {
+                        result.error("share_failed", e.message, null)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun appVersion(): String {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        val build = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+        return "${info.versionName} ($build)"
+    }
+
+    private fun shareRunJson(name: String, json: String): Boolean {
+        require(Regex("run-laps-[0-9T-]+\\.json").matches(name))
+        val directory = File(cacheDir, "run_exports").apply { mkdirs() }
+        val keepSince = System.currentTimeMillis() - 86_400_000L
+        directory.listFiles()?.forEach { if (it.lastModified() < keepSince) it.deleteRecursively() }
+        val shareDir = File(directory, UUID.randomUUID().toString()).apply { mkdir() }
+        val file = File(shareDir, name).apply { writeText(json, Charsets.UTF_8) }
+        val uri = FileProvider.getUriForFile(this, "$packageName.run-exports", file)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            // Matches document share targets, including those that do not declare application/json.
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri(name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(send, null))
+        return true
     }
 
     // 16-bit mono PCM at 44.1 kHz, mixed over any music (no audio focus taken)
