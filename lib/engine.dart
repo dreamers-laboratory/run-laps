@@ -8,6 +8,9 @@ export 'track.dart';
 
 const double mile = 1609.344;
 const double mpsToMph = 3600 / mile;
+
+/// The caps: the world records run 20% faster. 100 m in 9.58 s for any moment, 400 m in 43.03 s for a lap.
+const double maxMps = 1.2 * 100 / 9.58, maxLapMps = 1.2 * 400 / 43.03;
 const double _earth = 6371008.8, _k = math.pi / 180;
 
 class Fix {
@@ -15,6 +18,11 @@ class Fix {
   final int t; // ms
   final double? spd, spdAcc; // m/s, the chip's Doppler speed when it has one
   const Fix(this.lat, this.lon, this.acc, this.t, {this.spd, this.spdAcc});
+
+  List<num?> toRecord() {
+    double? finite(double? v) => v != null && v.isFinite ? v : null;
+    return [t, finite(lat), finite(lon), finite(acc), finite(spd), finite(spdAcc)];
+  }
 }
 
 /// The fixes near the start, for timing a pass.
@@ -68,6 +76,10 @@ class Run {
   final int lane, t0, defDir;
   final List<Map<String, dynamic>> tracks; // tracks seen before, looked for at the first fix
   final List<List<int>> pauses = []; // [from, to]
+  final List<List<num?>> fixLog = [];
+  bool recordFixes = false, fixLogFromStart = false;
+  int fixLogDropped = 0;
+  Map<String, dynamic>? fixLogSeed;
   Map<String, double>? ref;
   Pt? start, cur, last, prevP, lastSm;
   int prevT = 0, lastSmT = 0, lastFixT = 0, lastLapT, tInBand = 0;
@@ -109,6 +121,12 @@ class Run {
     'lane': lane,
     't0': t0,
     'pauses': pauses,
+    if (recordFixes) ...{
+      'fixLog': fixLog,
+      'fixLogFromStart': fixLogFromStart,
+      'fixLogDropped': fixLogDropped,
+      'fixLogSeed': fixLogSeed,
+    },
     'ref': ref,
     'start': start?.toJson(),
     'since': since,
@@ -148,6 +166,11 @@ class Run {
       ..pauses.addAll([
         for (final p in j['pauses'] as List) [(p[0] as num).toInt(), (p[1] as num).toInt()],
       ])
+      ..recordFixes = true
+      ..fixLogFromStart = j['fixLogFromStart'] == true
+      ..fixLogDropped = i('fixLogDropped') ?? 0
+      ..fixLogSeed = (j['fixLogSeed'] as Map?)?.cast<String, dynamic>()
+      ..fixLog.addAll([for (final f in j['fixLog'] as List? ?? []) (f as List).cast<num?>()])
       ..ref = (j['ref'] as Map?)?.map((k, v) => MapEntry(k as String, (v as num).toDouble()))
       ..start = j['start'] == null ? null : Pt.fromJson(j['start'])
       ..since = d('since')
@@ -237,7 +260,7 @@ void closeWindow(Run r) {
   final w = r.win!;
   r.win = null;
   final t = passTime(w);
-  if (t - r.lastLapT < r.L / 9 * 1000) return; // quicker than a world record: not a lap
+  if (t - r.lastLapT < r.L / maxLapMps * 1000) return; // past the cap: not a lap
   _closeLap(r, t, w.since, true);
   r.armed = false;
 }
@@ -250,15 +273,53 @@ double _median(List<double> v) {
 double _startR(Run r, double acc) => math.min(0.09 * r.L, math.max(20.0, 2.5 * acc));
 double _gate(Run r, double acc) => math.max(0.15 * r.L, _startR(r, acc) + 15);
 
+/// Further from the last good fix than the cap allows (maxMps): a bad fix. Still that far 10 s on, GPS
+/// really moved (a stale first fix, a GPS simulator): the jump is lifted over like a gap and never
+/// counted as running. If nothing was run yet, the run starts at the new place.
+bool _jumped(Run r, Pt p, int t) {
+  if (r.prevP == null || p.dist(r.prevP!) / math.max((t - r.prevT) / 1000, 0.2) <= maxMps) return false;
+  if (t - r.prevT < 10000) return true;
+  _lift(r);
+  if (r.laps.isEmpty && !r.off && r.total < 20 && r.odo < 20) {
+    r
+      ..ref = null
+      ..start = null
+      ..cur = null
+      ..lastFixT = 0
+      ..top = 0
+      ..lapTopNow = 0
+      ..speedNow = 0
+      ..oval = Oval.lane(r.lane)
+      ..geo = null
+      ..dir = r.defDir
+      ..sense = 'default'
+      ..uStart = null
+      ..sensedAt = null
+      ..anchored = true
+      ..tInBand = 0
+      ..odoInBand = 0
+      ..fracInBand = Frac.zero;
+    r.trace.clear();
+    r.dec.fromStart = true;
+  }
+  return false;
+}
+
 /// Feed one fix; returns how many laps it completed.
 int feed(Run r, Fix fix) {
+  if (r.recordFixes) {
+    // Keep rejected readings too, so a replay can try a different cutoff.
+    if (r.fixLog.length < 40000) {
+      r.fixLog.add(fix.toRecord());
+    } else {
+      r.fixLogDropped++;
+    }
+  }
   if (!(fix.acc <= 30)) return 0;
+  if (r.ref != null && _jumped(r, _toXY(r.ref!, fix.lat, fix.lon), fix.t)) return 0;
   final first = r.ref == null;
   r.ref ??= {'lat': fix.lat, 'lon': fix.lon};
   final p = _toXY(r.ref!, fix.lat, fix.lon);
-  if (r.prevP != null && fix.t - r.prevT < 10000 && p.dist(r.prevP!) / math.max((fix.t - r.prevT) / 1000, 0.2) > 12) {
-    return 0; // a teleport: bad fix
-  }
   r.prevP = p;
   r.prevT = fix.t;
   r.start ??= p;
@@ -278,7 +339,7 @@ int feed(Run r, Fix fix) {
   if (v == null && r.lastSm != null && fix.t > r.lastSmT) v = sm.dist(r.lastSm!) / ((fix.t - r.lastSmT) / 1000);
   r.lastSm = sm;
   r.lastSmT = fix.t;
-  if (v != null && v < 13) {
+  if (v != null && v < maxMps) {
     r.vbuf.add(v);
     if (r.vbuf.length > 3) r.vbuf.removeAt(0);
     r.speedNow = _median(r.vbuf);
@@ -341,8 +402,11 @@ int feed(Run r, Fix fix) {
       }
       if ((ds >= rr + 10 && w.after >= 2) || (ds > w.d + 20 && w.after >= 4) || ds > rr + 30) closeWindow(r);
     }
-    // the pass by the start was lost to a GPS gap
-    if (r.win == null && ds > gate && r.since > 1.5 * lg) _closeLap(r, r.crossT ?? fix.t, lg, false);
+    // the pass by the start was lost to a GPS gap (and never past the lap cap)
+    final at = r.crossT ?? fix.t;
+    if (r.win == null && ds > gate && r.since > 1.5 * lg && at - r.lastLapT >= r.L / maxLapMps * 1000) {
+      _closeLap(r, at, lg, false);
+    }
   }
   return r.laps.length - before;
 }
@@ -369,6 +433,8 @@ void _knownTrack(Run r) {
     }
   }
   if (best == null) return;
+  // Only the relevant seed leaves the device; never export the full list of saved tracks.
+  if (r.recordFixes) r.fixLogSeed ??= Map.of(best);
   final c = _centreOf(r, best);
   r.oval = trackOval(best, r.lane);
   r.geo = Geo.centred((best['a'] as num).toDouble(), c.x, c.y);
@@ -487,12 +553,13 @@ Reg? _register(Run r) {
 
 void _adopt(Run r, Reg g, int t) {
   final wasDir = r.dir, wasU = r.uStart ?? r.oval.uFinish;
+  final kept = r.sense == 'sensed' && r.anchored; // a surer fit keeps a start already on the track
   r.oval = g.oval;
   r.geo = g.geo;
   r.dir = g.dir;
   r.sense = 'sensed';
   r.senseS = r.dec.s.last;
-  _placeStart(r);
+  _placeStart(r, kept: kept);
   if (r.dir != wasDir || !r.oval.standard || r.uStart == null || _gapM(r.oval, r.uStart!, wasU) > 25) r.sensedAt = t;
 }
 
@@ -724,6 +791,11 @@ void _anchor(Run r, int t, Pt p) {
 /// Stopped from a to b, then going again.
 void resumeRun(Run r, int a, int b) {
   r.pauses.add([a, b]);
+  _lift(r);
+}
+
+/// A break in the path: nothing measured across it.
+void _lift(Run r) {
   r
     ..prevP = null
     ..buf = []

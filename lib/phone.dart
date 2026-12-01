@@ -15,6 +15,27 @@ Future<bool> canSetSaver() async => await _ch.invokeMethod<bool>('canSave') ?? f
 /// Ask to be left out of Android's battery optimisation, so a run keeps going with the screen off.
 Future<void> unrestrict() => _ch.invokeMethod('unrestrict');
 
+/// Read the installed package version. The legacy Android export patch is
+/// scoped to 1.2.0+3 and has no native responder for this method.
+Future<String?> installedVersion() async {
+  try {
+    return await _ch.invokeMethod<String>('appVersion');
+  } on MissingPluginException {
+    return null;
+  } on PlatformException {
+    return null;
+  }
+}
+
+/// A patch can run on an old native build that does not implement file sharing.
+Future<bool> shareRunJson(String name, String json) async {
+  try {
+    return await _ch.invokeMethod<bool>('shareRunJson', {'name': name, 'json': json}) == true;
+  } on MissingPluginException {
+    return false;
+  }
+}
+
 /// A small meditation bell, 16-bit mono at 44.1 kHz: a soft strike, singing-bowl partials and a slow
 /// beat, gone in two seconds.
 final Uint8List bell = () {

@@ -10,6 +10,7 @@ import 'goal.dart';
 import 'gps.dart';
 import 'painters.dart';
 import 'phone.dart';
+import 'run_export.dart';
 import 'store.dart';
 import 'style.dart';
 
@@ -318,7 +319,9 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
     }
     final t0 = nowMs(), l = gps.last;
     setState(() {
-      run = Run(goal.lane, t0, dir: Store.defaultDir(), tracks: Store.tracks());
+      run = Run(goal.lane, t0, dir: Store.defaultDir(), tracks: Store.tracks())
+        ..recordFixes = true
+        ..fixLogFromStart = true;
       if (l != null && t0 - l.t < 4000) feed(run!, Fix(l.lat, l.lon, l.acc, t0, spd: l.spd, spdAcc: l.spdAcc));
       sensePrev = run!.sense;
       offPrev = false;
@@ -375,7 +378,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
   void _saveHistory() {
     final e = historyEntry(run!, finalT!, finalFrac, goal.label);
     if ((e['el'] as int) < 60000 && (e['metres'] as int) < 100) return; // a start and stop by accident
-    Store.saveHistory([e, ...Store.history().where((x) => x['id'] != e['id'])]);
+    final details = run!.fixLog.isEmpty ? null : RunExport.details(run!, finalT!);
+    Store.saveHistory([e, ...Store.history().where((x) => x['id'] != e['id'])], replay: details);
   }
 
   Future<void> _continue() async {
@@ -714,7 +718,8 @@ class ProfilePage extends StatefulWidget {
 class _ProfilePageState extends State<ProfilePage> {
   late final amount = TextEditingController(text: g.fieldText);
   final focus = FocusNode();
-  bool bad = false, adv = false, saverOk = false;
+  bool bad = false, adv = false, dev = false, saverOk = false;
+  String? appVersion;
   Goal get g => widget.goal;
 
   @override
@@ -726,6 +731,9 @@ class _ProfilePageState extends State<ProfilePage> {
       } else {
         setState(_sync);
       }
+    });
+    installedVersion().then((v) {
+      if (mounted) setState(() => appVersion = v ?? '1.2.0 (3)');
     });
     canSetSaver().then((v) {
       if (mounted) setState(() => saverOk = v);
@@ -895,6 +903,77 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   /// The track as sensed (its shape, where you last started, which way round), battery mode, the bell.
+  Future<void> _exportRun() async {
+    final runs = Store.history();
+    if (runs.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No saved runs to export.')));
+      return;
+    }
+    final entry = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(title: Text('Choose a run', style: mono(14, weight: 500))),
+            for (final e in runs)
+              ListTile(
+                title: Text(whenOf(e['id'] as int, long: true), style: mono(13)),
+                subtitle: Text('${miles(e['metres'] as num)} · ${e['n']} laps', style: mono(12)),
+                onTap: () => Navigator.pop(ctx, e),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || entry == null) return;
+    final raw = Store.replay(entry['id'] as int);
+    final json = RunExport.encode(entry, raw);
+    final hasRaw = RunExport.hasRaw(raw);
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Export run'),
+        content: Text(
+          hasRaw
+              ? 'This JSON includes your precise GPS location. Share it only with the recipient you choose.'
+              : 'This run has a saved route and lap splits, but no raw GPS fixes. New runs capture fixes for replay.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'copy'), child: const Text('Copy JSON')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'share'), child: const Text('Share JSON')),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    try {
+      if (choice == 'share' && await shareRunJson(RunExport.fileName(entry), json)) return;
+      if (!mounted) return;
+      // Android's clipboard is IPC size-limited. Keep a usable fallback for long runs.
+      if (json.length > 350000) {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('JSON too large to copy safely'),
+            content: const Text('Sharing this run as a file requires the updated app build.'),
+            actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Done'))],
+          ),
+        );
+        return;
+      }
+      await Clipboard.setData(ClipboardData(text: json));
+      if (!mounted) return;
+      final message = choice == 'share'
+          ? 'Share sheet unavailable on this build. JSON copied.'
+          : 'Run JSON copied.';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    } on PlatformException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not export run. Try Copy JSON.')));
+    }
+  }
+
   Widget _advanced() {
     final tracks = Store.tracks()..sort((a, b) => ((b['used'] as num?) ?? 0).compareTo((a['used'] as num?) ?? 0));
     final t = tracks.firstOrNull, o = trackOval(t, g.lane), std = t == null || (t['std'] as bool? ?? true);
@@ -973,6 +1052,15 @@ class _ProfilePageState extends State<ProfilePage> {
                   Store.set('laps.bell', on ? true : null);
                   if (on) ringBell();
                 }),
+                Container(height: 1, color: C.rule, margin: const EdgeInsets.symmetric(vertical: 18)),
+                TextButton(
+                  onPressed: () => setState(() => dev = !dev),
+                  child: Text('developer ${dev ? '−' : '+'}', style: mono(13)),
+                ),
+                if (dev) ...[
+                  _note('app version · ${appVersion ?? '…'}'),
+                  TextButton(onPressed: _exportRun, child: Text('Export a run', style: mono(13))),
+                ],
               ],
             ),
           ),
