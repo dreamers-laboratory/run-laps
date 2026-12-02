@@ -320,7 +320,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
     }
     final t0 = nowMs(), l = gps.last;
     setState(() {
-      run = Run(goal.lane, t0, dir: Store.defaultDir(), tracks: Store.tracks())
+      run = Run(goal.lane, t0, tracks: Store.tracks())
         ..recordFixes = true
         ..fixLogFromStart = true;
       if (l != null && t0 - l.t < 4000) feed(run!, Fix(l.lat, l.lon, l.acc, t0, spd: l.spd, spdAcc: l.spdAcc));
@@ -509,7 +509,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
             trace: _trace(),
             uStart: r == null ? o.uFinish : uStartShown(r),
             shown: shown,
-            dir: r?.dir ?? Store.defaultDir(),
+            dir: r?.dir ?? 1,
           ),
         ),
       ),
@@ -988,7 +988,7 @@ class _ProfilePageState extends State<ProfilePage> {
   Widget _advanced() {
     final tracks = Store.tracks()..sort((a, b) => ((b['used'] as num?) ?? 0).compareTo((a['used'] as num?) ?? 0));
     final t = tracks.firstOrNull, o = trackOval(t, g.lane), std = t == null || (t['std'] as bool? ?? true);
-    final dir = (t?['dir'] as num?)?.toInt() ?? Store.defaultDir(), u0 = (t?['u0'] as num?)?.toDouble() ?? o.uFinish;
+    final dir = (t?['dir'] as num?)?.toInt() ?? 1, u0 = (t?['u0'] as num?)?.toDouble() ?? o.uFinish;
     final way = dir == 1 ? 'counter-clockwise' : 'clockwise';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1030,17 +1030,6 @@ class _ProfilePageState extends State<ProfilePage> {
                       : 'sensed ${whenOf((t['used'] as num).toInt())} · the tick is where you started',
                   style: mono(12),
                 ),
-                const SizedBox(height: 14),
-                _pills(const ['counter-clockwise', 'clockwise'], way, (v) {
-                  final d = v == 'clockwise' ? -1 : 1;
-                  if (t == null) {
-                    Store.setDefaultDir(d);
-                  } else {
-                    t['dir'] = d;
-                    Store.saveTracks(tracks);
-                  }
-                  setState(() {});
-                }, height: 40),
                 if (t != null)
                   Confirm('forget this track', () {
                     Store.saveTracks(tracks.skip(1).toList());

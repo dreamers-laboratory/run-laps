@@ -56,8 +56,4 @@ class Store {
     for (final e in (get('laps.tracks') as List? ?? [])) (e as Map).cast<String, dynamic>(),
   ];
   static Future<void> saveTracks(List<Map<String, dynamic>> t) => set('laps.tracks', t);
-
-  /// Which way round you run where no track is known yet: 1 counter-clockwise, -1 clockwise.
-  static int defaultDir() => (get('laps.dir') as num?)?.toInt() ?? 1;
-  static Future<void> setDefaultDir(int d) => set('laps.dir', d);
 }

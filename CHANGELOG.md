@@ -2,6 +2,7 @@
 
 ## 1.2.2 (5)
 
+- Remove the manual clockwise/counter-clockwise switch. Track direction is detected automatically.
 - Add Developer at the bottom of Advanced with the installed app version and run export.
 - Export past routes and lap splits, and capture GPS fixes for replay on new runs.
 - Share a single run as a JSON attachment with the system share sheet.
