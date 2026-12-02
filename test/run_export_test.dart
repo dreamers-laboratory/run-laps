@@ -103,6 +103,8 @@ void main() {
     await reveal('advanced +');
     await t.tap(find.text('advanced +'));
     await t.pumpAndSettle();
+    expect(find.text('clockwise'), findsNothing);
+    expect(find.text('counter-clockwise'), findsNothing);
     await reveal('developer +');
     expect(find.text('Export a run'), findsNothing);
     await t.tap(find.text('developer +'));
