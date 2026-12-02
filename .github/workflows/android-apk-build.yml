@@ -25,7 +25,8 @@ jobs:
         run: sdkmanager --channel=3 --install "platforms;android-37.0" "build-tools;36.1.0" "ndk;28.2.13676358"
       - run: flutter pub get --enforce-lockfile
       - run: flutter test --no-pub
-      - run: flutter build apk --release --no-pub
+      - name: Build release and regenerate plugin registration
+        run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
           name: run-laps-1.2.2-to-sign
