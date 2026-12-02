@@ -60,7 +60,10 @@ String hms(num? ms) {
 }
 
 String f1(num? v) => v == null ? '—' : v.toStringAsFixed(1);
-String miles(num metres) => '${trim2(metres / mile)} mi';
+String distTxt(num metres) => '${trim2(metres / Units.distM)} ${Units.dist}';
+
+/// A speed kept in mph, in your units.
+String sp(num? mph) => mph == null ? '—' : f1(Units.fromMph(mph));
 
 String whenOf(int id, {bool long = false}) {
   final d = DateTime.fromMillisecondsSinceEpoch(id);
@@ -144,6 +147,9 @@ class _ConfirmState extends State<Confirm> {
   }
 }
 
+/// What the ledger shows between its 5 s refreshes.
+typedef _Shown = ({int at, int laps, double? now, double? avg, int? lastLap, double? avgLap, double? finish});
+
 class _Hold {
   final int pressT, snapN;
   final Frac snapFrac;
@@ -180,6 +186,8 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
   List<Pt?> traceOnOval = const [];
   Object? traceKey, routeKey;
   RouteShape? route;
+  _Shown? shown;
+  double turn = 0; // direction up: the drawing's turn, unwrapped
 
   @override
   void initState() {
@@ -329,6 +337,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
       traceKey = null;
       route = null;
       phase = 'running';
+      shown = null;
       finalT = null;
       finalFrac = null;
     });
@@ -388,6 +397,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
       resumeRun(run!, finalT!, nowMs());
       finalT = null;
       finalFrac = null;
+      shown = null;
       phase = 'running';
     });
     await gps.start(foreground: true);
@@ -404,6 +414,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
       finalFrac = null;
       traceKey = null;
       route = null;
+      shown = null;
     });
     Store.set('laps.run', null);
   }
@@ -498,18 +509,34 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
   }
 
   Widget _trackView(double h, double shown) {
-    final r = run, o = r?.oval ?? Oval.lane(goal.lane);
+    final r = run, o = r == null ? Oval.lane(goal.lane) : drawOval(r), up = Store.get('laps.up') == true;
+    final u0 = r == null ? o.uFinish : uStartShown(r), dir = r?.dir ?? 1;
+    if (!up) turn = 0; // turned back on later: it starts from level, not from every lap since
+    if (up) {
+      // the shortest way round to the new heading, so the drawing never spins the long way
+      final want = upTurn(o, r == null ? null : drawAvg(r), u0 + dir * shown, dir), d = want - turn;
+      turn += d - 2 * math.pi * (d / (2 * math.pi)).roundToDouble();
+    }
     return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: h * 0.27),
+      constraints: BoxConstraints(maxHeight: h * (up ? 0.34 : 0.27)),
       child: AspectRatio(
-        aspectRatio: trackAspect,
-        child: CustomPaint(
-          painter: TrackPainter(
-            oval: o,
-            trace: _trace(),
-            uStart: r == null ? o.uFinish : uStartShown(r),
-            shown: shown,
-            dir: r?.dir ?? 1,
+        aspectRatio: up ? 1.3 : trackAspect,
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(end: up ? turn : 0),
+          duration: const Duration(milliseconds: 900),
+          curve: Curves.easeInOut,
+          builder: (_, a, _) => CustomPaint(
+            painter: TrackPainter(
+              oval: o,
+              trace: _trace(),
+              uStart: u0,
+              shown: shown,
+              dir: dir,
+              avg: r == null ? null : drawAvg(r),
+              faint: r == null || r.avgN == 0,
+              up: up,
+              turn: a,
+            ),
           ),
         ),
       ),
@@ -539,7 +566,7 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
             ),
           ),
           a11y(
-            'your route, ${miles(rt.h)} end to end',
+            'your route, ${distTxt(rt.h)} end to end',
             CustomPaint(size: box, painter: RoutePainter(rt)),
             button: false,
           ),
@@ -548,16 +575,17 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
     );
   }
 
+  /// What the drawn track is: a first guess during lap 1, then the average of your laps.
   Widget _sensedNote() {
     final r = run;
-    final on = phase == 'running' && r != null && !r.off && r.sensedAt != null && nowMs() - r.sensedAt! < 20000;
+    final t = r == null || r.off
+        ? ''
+        : r.avgN == 0
+        ? 'track: first lap, sensing'
+        : 'track: average of ${r.avgN} lap${r.avgN == 1 ? '' : 's'}';
     return Align(
       alignment: Alignment.centerLeft,
-      child: AnimatedOpacity(
-        opacity: on ? 1 : 0,
-        duration: const Duration(milliseconds: 400),
-        child: Text('track shape sensed', style: mono(12)),
-      ),
+      child: Text(t, style: mono(12)),
     );
   }
 
@@ -600,17 +628,49 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
           );
   }
 
+  /// The numbers that move, held for 5 s so they can be read (a new lap shows at once).
+  _Shown _sample(Stats s) {
+    final r = run!, t = phase == 'running' ? nowMs() : finalT!, laps = lapTimes(r, t), keep = shown;
+    if (keep != null && phase == 'running' && t - keep.at < 5000 && keep.laps == laps.length) return keep;
+    return shown = (
+      at: t,
+      laps: laps.length,
+      now: phase == 'running' && t - r.lastFixT < 10000 ? r.speedNow * mpsToMph : null,
+      avg: s.mph,
+      lastLap: laps.lastOrNull,
+      avgLap: s.avgLap,
+      finish: finishMs(r, s, goal.metres, laps),
+    );
+  }
+
+  void _openLaps() {
+    if (run == null) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => LiveRun(
+          () => historyEntry(
+            run!,
+            phase == 'running' ? nowMs() : finalT!,
+            phase == 'running' ? null : finalFrac,
+            goal.label,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _ledger(Stats? s, bool reached) {
+    final v = s == null ? null : _sample(s), u = Units.speed;
     final rows = <(String, String, String?)>[
-      ('laps', '${s?.n ?? 0}', '/${lapsTxt(goal.metres / (run?.L ?? goal.lapM))}'),
-      ('completed', '${s == null ? 0 : (s.metres / goal.metres * 100).floor()}%', null),
       ('time', hms(s?.el ?? 0), null),
-      ('avg lap', hms(s?.avgLap), null),
-      ('mph', f1(s?.mph), null),
-      ('top mph', f1(s?.topMph), null),
-      reached
-          ? ('finished', hms(run!.reachedEl), null)
-          : ('finish', s != null && s.metres >= 100 ? hms(s.el * goal.metres / s.metres) : '—', null),
+      ('completed', '${s == null ? 0 : (s.metres / goal.metres * 100).floor()}%', null),
+      ('$u now', sp(v?.now), null),
+      ('avg $u', sp(v?.avg), null),
+      ('top $u', sp(s?.topMph), null),
+      ('last lap', hms(v?.lastLap), null),
+      ('avg lap', hms(v?.avgLap), null),
+      reached ? ('finished', hms(run!.reachedEl), null) : ('finish', hms(v?.finish), null),
+      ('laps', '${s?.n ?? 0}', '/${lapsTxt(goal.metres / (run?.L ?? goal.lapM))}'),
     ];
     return LayoutBuilder(
       builder: (context, c) {
@@ -619,35 +679,40 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin, Widget
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             for (final (i, (k, v, of)) in rows.indexed)
-              Container(
-                height: rowH,
-                decoration: BoxDecoration(
-                  border: Border(
-                    top: i == 0 ? const BorderSide(color: C.rule) : BorderSide.none,
-                    bottom: const BorderSide(color: C.rule),
+              () {
+                // the laps open every lap and the graph
+                final opens = k == 'laps' && run != null;
+                final row = Container(
+                  height: rowH,
+                  decoration: BoxDecoration(
+                    border: Border(
+                      top: i == 0 ? const BorderSide(color: C.rule) : BorderSide.none,
+                      bottom: const BorderSide(color: C.rule),
+                    ),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    Text(k, style: mono(13)),
-                    const Spacer(),
-                    Semantics(
-                      container: true,
-                      excludeSemantics: true,
-                      label: k,
-                      value: of == null ? v : '$v of ${of.substring(1)}',
-                      child: Text.rich(
-                        TextSpan(
-                          children: [
-                            TextSpan(text: v, style: mono(fs, weight: 300, height: 1)),
-                            if (of != null) TextSpan(text: ' $of', style: mono(fs * 0.5, weight: 300)),
-                          ],
+                  child: Row(
+                    children: [
+                      Text(k, style: mono(13, underline: opens)),
+                      const Spacer(),
+                      Semantics(
+                        container: true,
+                        excludeSemantics: true,
+                        label: k,
+                        value: of == null ? v : '$v of ${of.substring(1)}',
+                        child: Text.rich(
+                          TextSpan(
+                            children: [
+                              TextSpan(text: v, style: mono(fs, weight: 300, height: 1)),
+                              if (of != null) TextSpan(text: ' $of', style: mono(fs * 0.5, weight: 300)),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              ),
+                    ],
+                  ),
+                );
+                return opens ? tap('laps, $v of ${of!.substring(1)}, open every lap', _openLaps, row) : row;
+              }(),
           ],
         );
       },
@@ -820,7 +885,7 @@ class _ProfilePageState extends State<ProfilePage> {
         ),
       ),
       _note(
-        bad ? 'type miles, 5k, or 40 laps' : '= ${miles(g.metres)} · ${lapsTxt(g.laps)} laps',
+        bad ? 'type miles, 5k, or 40 laps' : '= ${distTxt(g.metres)} · ${lapsTxt(g.laps)} laps',
         color: bad ? C.ran : C.ink,
       ),
       label('lane'),
@@ -836,7 +901,8 @@ class _ProfilePageState extends State<ProfilePage> {
         ),
       ),
       _note(
-        'lane ${g.lane} · ${laneLength(g.lane).toStringAsFixed(2)} m a lap · 4 laps = ${miles(4 * laneLength(g.lane))}'
+        'lane ${g.lane} · ${g.lapM.toStringAsFixed(1)} m a lap'
+        ' · 4 laps = ${distTxt(4 * g.lapM)}'
         '${widget.running ? ' · after this run' : ''}',
       ),
       _advanced(),
@@ -854,9 +920,7 @@ class _ProfilePageState extends State<ProfilePage> {
         contentPadding: const EdgeInsets.symmetric(horizontal: 4),
         title: Text('ABOUT', style: mono(12)),
         trailing: const Icon(Icons.chevron_right, size: 18, color: C.ink),
-        onTap: () => Navigator.of(context).push<void>(
-          MaterialPageRoute(builder: (_) => const RunLapsAboutPage()),
-        ),
+        onTap: () => Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => const RunLapsAboutPage())),
       ),
     ]);
   }
@@ -891,7 +955,7 @@ class _ProfilePageState extends State<ProfilePage> {
                     children: [
                       Row(
                         children: [
-                          Text(miles(e['metres'] as num), style: mono(18, weight: 300)),
+                          Text(distTxt(e['metres'] as num), style: mono(18, weight: 300)),
                           const Spacer(),
                           Text(hms(e['el'] as num), style: mono(18, weight: 300)),
                         ],
@@ -930,7 +994,7 @@ class _ProfilePageState extends State<ProfilePage> {
             for (final e in runs)
               ListTile(
                 title: Text(whenOf(e['id'] as int, long: true), style: mono(13)),
-                subtitle: Text('${miles(e['metres'] as num)} · ${e['n']} laps', style: mono(12)),
+                subtitle: Text('${distTxt(e['metres'] as num)} · ${e['n']} laps', style: mono(12)),
                 onTap: () => Navigator.pop(ctx, e),
               ),
           ],
@@ -975,9 +1039,7 @@ class _ProfilePageState extends State<ProfilePage> {
       }
       await Clipboard.setData(ClipboardData(text: json));
       if (!mounted) return;
-      final message = choice == 'share'
-          ? 'Share sheet unavailable on this build. JSON copied.'
-          : 'Run JSON copied.';
+      final message = choice == 'share' ? 'Share sheet unavailable on this build. JSON copied.' : 'Run JSON copied.';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
     } on PlatformException {
       if (!mounted) return;
@@ -986,8 +1048,8 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Widget _advanced() {
-    final tracks = Store.tracks()..sort((a, b) => ((b['used'] as num?) ?? 0).compareTo((a['used'] as num?) ?? 0));
-    final t = tracks.firstOrNull, o = trackOval(t, g.lane), std = t == null || (t['std'] as bool? ?? true);
+    final tracks = Store.tracks()..sort(Store.byUse);
+    final t = tracks.firstOrNull, o = trackOval(t, g.lane);
     final dir = (t?['dir'] as num?)?.toInt() ?? 1, u0 = (t?['u0'] as num?)?.toDouble() ?? o.uFinish;
     final way = dir == 1 ? 'counter-clockwise' : 'clockwise';
     return Column(
@@ -1012,21 +1074,16 @@ class _ProfilePageState extends State<ProfilePage> {
                   'track picture: start tick, $way arrow',
                   AspectRatio(
                     aspectRatio: trackAspect,
-                    child: CustomPaint(painter: TrackPicture(o, u0, dir)),
+                    child: CustomPaint(painter: TrackPicture(o, u0, dir, nums(t?['avg']))),
                   ),
                   button: false,
                 ),
                 const SizedBox(height: 14),
-                Text(
-                  t == null
-                      ? 'no track sensed yet'
-                      : (std ? 'standard 400 m track' : '${o.perim.round()} m track, as sensed'),
-                  style: mono(13),
-                ),
+                Text(t == null ? 'no track yet' : '${keptLap(t, g.lane).round()} m a lap, as sensed', style: mono(13)),
                 const SizedBox(height: 4),
                 Text(
                   t == null
-                      ? 'until GPS sees your first bend: a standard track, started at the finish line'
+                      ? 'sensed as you run: drawn from your first bend, then the average of your laps'
                       : 'sensed ${whenOf((t['used'] as num).toInt())} · the tick is where you started',
                   style: mono(12),
                 ),
@@ -1048,6 +1105,21 @@ class _ProfilePageState extends State<ProfilePage> {
                   style: mono(12),
                 ),
                 const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Text('units', style: mono(13)),
+                    const Spacer(),
+                    _pills(const ['mph', 'km/h'], Units.speed, (v) {
+                      Store.set('laps.units', v == 'km/h' ? 'km' : null);
+                      setState(() {});
+                    }, height: 40),
+                  ],
+                ),
+                Text(Units.km ? 'km/h and kilometres everywhere' : 'mph and miles everywhere', style: mono(12)),
+                const SizedBox(height: 14),
+                _option('direction up', Store.get('laps.up') == true, (on) => Store.set('laps.up', on ? true : null)),
+                Text('the track turns so the way you run points up', style: mono(12)),
+                const SizedBox(height: 14),
                 _option('lap bell', Store.get('laps.bell') == true, (on) {
                   Store.set('laps.bell', on ? true : null);
                   if (on) ringBell();
@@ -1059,7 +1131,10 @@ class _ProfilePageState extends State<ProfilePage> {
                 ),
                 if (dev) ...[
                   _note('app version · ${appVersion ?? '…'}'),
-                  TextButton(onPressed: _exportRun, child: Text('Export a run', style: mono(13))),
+                  TextButton(
+                    onPressed: _exportRun,
+                    child: Text('Export a run', style: mono(13)),
+                  ),
                 ],
               ],
             ),
@@ -1129,7 +1204,99 @@ CustomPainter entrySketch(Map<String, dynamic> e, {bool ruler = true}) {
   return SketchPainter(
     sh == null ? Oval.lane(e['lane'] as int? ?? 1) : Oval((sh[0] as num).toDouble(), (sh[1] as num).toDouble()),
     pts,
+    nums(e['avg']),
   );
+}
+
+List<double>? nums(Object? v) => v is List ? [for (final x in v) (x as num).toDouble()] : null;
+
+/// The track a run went round, with what a lap of it is written inside.
+Widget _trackInfo(Map<String, dynamic> e) {
+  final lapM = (e['L'] as num).toDouble(), n = (e['avgN'] as num?)?.toInt() ?? 0;
+  final lines = [
+    '${lapM.round()} m a lap',
+    '${(Units.distM / lapM).toStringAsFixed(2)} laps a ${Units.km ? 'km' : 'mile'}',
+    '${f1(21097.5 / lapM)} laps a half marathon',
+    if (n > 0) 'average of $n lap${n == 1 ? '' : 's'}',
+  ];
+  return a11y(
+    'the track: ${lines.join(', ')}',
+    AspectRatio(
+      aspectRatio: 2,
+      child: Stack(
+        children: [
+          Positioned.fill(child: CustomPaint(painter: entrySketch({...e, 'pts': null}))),
+          Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [for (final l in lines) Text(l, style: mono(12, height: 1.5))],
+            ),
+          ),
+        ],
+      ),
+    ),
+    button: false,
+  );
+}
+
+/// Speed per lap: tap, drag along or point at a lap for its numbers.
+class _LapChart extends StatefulWidget {
+  final List<int> laps; // ms
+  final List<double> lapTop; // mph
+  final double lapM;
+  final num? top; // mph
+  const _LapChart(this.laps, this.lapTop, this.lapM, this.top);
+  @override
+  State<_LapChart> createState() => _LapChartState();
+}
+
+class _LapChartState extends State<_LapChart> {
+  int? sel;
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget, v = [for (final ms in w.laps) Units.fromMph(w.lapM / (ms / 1000) * mpsToMph)];
+    final k = sel != null && sel! < v.length ? sel : null;
+    return LayoutBuilder(
+      builder: (context, box) {
+        void pick(Offset p) => setState(() => sel = SpeedChart.lapAt(p.dx, box.maxWidth, v.length));
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            MouseRegion(
+              onHover: (e) => pick(e.localPosition),
+              child: GestureDetector(
+                onTapDown: (d) => pick(d.localPosition),
+                onHorizontalDragUpdate: (d) => pick(d.localPosition),
+                child: SizedBox(
+                  height: 150,
+                  width: double.infinity,
+                  child: CustomPaint(
+                    painter: SpeedChart(
+                      v,
+                      [for (final x in w.lapTop) Units.fromMph(x)],
+                      w.top == null ? null : Units.fromMph(w.top!),
+                      k,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(left: 4, top: 4),
+              child: Text(
+                k == null
+                    ? 'tap a lap for its numbers'
+                    : 'lap ${k + 1} · ${hms(w.laps[k])} · ${f1(v[k])} ${Units.speed}'
+                          '${k < w.lapTop.length && w.lapTop[k] > 0 ? ' · peak ${sp(w.lapTop[k])}' : ''}',
+                style: mono(12),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
 }
 
 /* ---------- one run: every lap ---------- */
@@ -1169,9 +1336,38 @@ Widget _lapRow(String n, String split, double? bar, String top, String total, {b
       Text(total, textAlign: TextAlign.right, style: mono(14)),
     ]);
 
+/// The run in progress as a [RunPage], redrawn every 5 s.
+class LiveRun extends StatefulWidget {
+  final Map<String, dynamic> Function() entry;
+  const LiveRun(this.entry, {super.key});
+  @override
+  State<LiveRun> createState() => _LiveRunState();
+}
+
+class _LiveRunState extends State<LiveRun> {
+  late var e = widget.entry();
+  late final Timer t;
+
+  @override
+  void initState() {
+    super.initState();
+    t = Timer.periodic(const Duration(seconds: 5), (_) => setState(() => e = widget.entry()));
+  }
+
+  @override
+  void dispose() {
+    t.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => RunPage(entry: e, live: true);
+}
+
 class RunPage extends StatelessWidget {
   final Map<String, dynamic> entry;
-  const RunPage({super.key, required this.entry});
+  final bool live; // the run in progress: nothing to delete yet
+  const RunPage({super.key, required this.entry, this.live = false});
 
   @override
   Widget build(BuildContext context) {
@@ -1179,19 +1375,19 @@ class RunPage extends StatelessWidget {
     final laps = [for (final x in e['laps'] as List? ?? []) (x as num).toInt()];
     final lapTop = [for (final x in e['lapTop'] as List? ?? []) (x as num).toDouble()];
     final lapM = (e['L'] as num?)?.toDouble() ?? laneLength(e['lane'] as int? ?? 1);
-    double mph(int ms) => lapM / (ms / 1000) * mpsToMph;
+    double mph(int ms) => Units.fromMph(lapM / (ms / 1000) * mpsToMph);
     final fastest = laps.isEmpty ? null : laps.reduce(math.min), slowest = laps.isEmpty ? null : laps.reduce(math.max);
     final avg = laps.isEmpty ? null : laps.reduce((a, b) => a + b) / laps.length;
     final top = e['top'] as num?;
     // stops and stretches off the track, in order (off first when both start at once)
     final breaks = [
       for (final o in e['off'] as List? ?? [])
-        ((o[0] as num).toInt(), 0, _lapRow('off', hms(o[1] as num), null, '', miles(o[2] as num), stop: true)),
+        ((o[0] as num).toInt(), 0, _lapRow('off', hms(o[1] as num), null, '', distTxt(o[2] as num), stop: true)),
       for (final p in e['pauses'] as List? ?? [])
         ((p[0] as num).toInt(), 1, _lapRow('stop', hms(p[1] as num), null, '', '', stop: true)),
     ]..sort((a, b) => a.$1 != b.$1 ? a.$1.compareTo(b.$1) : a.$2.compareTo(b.$2));
     final rows = <Widget>[];
-    var cum = 0, bi = 0;
+    var cum = (e['lap0'] as num? ?? 0).toInt(), bi = 0; // run time, from Start
     void until(num end) {
       while (bi < breaks.length && breaks[bi].$1 < end) {
         rows.add(breaks[bi++].$3);
@@ -1206,7 +1402,7 @@ class RunPage extends StatelessWidget {
           '${i + 1}',
           hms(ms),
           slowest! > fastest! ? 0.35 + 0.65 * (ms - fastest) / (slowest - fastest) : 1.0,
-          i < lapTop.length && lapTop[i] > 0 ? f1(lapTop[i]) : '',
+          i < lapTop.length && lapTop[i] > 0 ? sp(lapTop[i]) : '',
           hms(cum),
           best: ms == fastest,
         ),
@@ -1234,55 +1430,53 @@ class RunPage extends StatelessWidget {
           padding: const EdgeInsets.only(left: 4),
           child: Text(whenOf(e['id'] as int, long: true), style: mono(13)),
         ),
-        const SizedBox(height: 14),
-        AspectRatio(
-          aspectRatio: e['route'] == true ? 1.3 : trackAspect,
-          child: CustomPaint(painter: entrySketch(e)),
-        ),
-        const SizedBox(height: 22),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-          decoration: card,
-          child: Wrap(
-            runSpacing: 18,
-            children: [
-              for (final (k, v) in [
-                ('distance', miles(e['metres'] as num)),
-                ('time', hms(e['el'] as num)),
-                ('laps', '${e['n']}'),
-                ('avg lap', hms(avg)),
-                ('mph', f1(e['mph'] as num?)),
-                ('fastest', top == null ? '—' : '${f1(top)} mph'),
-                ('best lap', hms(fastest)),
-                ('lane', '${e['lane'] ?? 1}'),
-              ])
-                FractionallySizedBox(
-                  widthFactor: 1 / 3,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(v, style: mono(21, weight: 300)),
-                      const SizedBox(height: 5),
-                      Text(k, style: mono(12)),
-                    ],
-                  ),
-                ),
-            ],
+        // live: just the graph and the laps (the track and the numbers are on the run screen)
+        if (!live) ...[
+          const SizedBox(height: 14),
+          AspectRatio(
+            aspectRatio: e['route'] == true ? 1.3 : trackAspect,
+            child: CustomPaint(painter: entrySketch(e)),
           ),
-        ),
+          const SizedBox(height: 22),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+            decoration: card,
+            child: Wrap(
+              runSpacing: 18,
+              children: [
+                for (final (k, v) in [
+                  ('distance', distTxt(e['metres'] as num)),
+                  ('time', hms(e['el'] as num)),
+                  ('laps', '${e['n']}'),
+                  ('avg lap', hms(avg)),
+                  ('avg ${Units.speed}', sp(e['mph'] as num?)),
+                  ('fastest', top == null ? '—' : '${sp(top)} ${Units.speed}'),
+                  ('best lap', hms(fastest)),
+                  ('lane', '${e['lane'] ?? 1}'),
+                ])
+                  FractionallySizedBox(
+                    widthFactor: 1 / 3,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(v, style: mono(21, weight: 300)),
+                        const SizedBox(height: 5),
+                        Text(k, style: mono(12)),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
         if (laps.isNotEmpty) ...[
-          label('mph per lap'),
+          label('${Units.speed} per lap'),
           Semantics(
             container: true,
-            label: 'mph per lap',
-            value: 'best lap ${f1(mph(fastest!))} mph${top == null ? '' : ', peak ${f1(top)} mph'}',
-            child: SizedBox(
-              height: 150,
-              child: CustomPaint(
-                size: Size.infinite,
-                painter: SpeedChart([for (final ms in laps) mph(ms)], lapTop, top?.toDouble()),
-              ),
-            ),
+            label: '${Units.speed} per lap',
+            value:
+                'best lap ${f1(mph(fastest!))} ${Units.speed}${top == null ? '' : ', peak ${sp(top)} ${Units.speed}'}',
+            child: _LapChart(laps, lapTop, lapM, top),
           ),
         ],
         label('every lap'),
@@ -1296,14 +1490,16 @@ class RunPage extends StatelessWidget {
             child: Text('no full laps', style: mono(13)),
           ),
         ...rows,
+        if (!live && e['route'] != true && e['L'] != null) ...[label('the track'), _trackInfo(e)],
         const SizedBox(height: 24),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Confirm('delete run', () {
-            Store.saveHistory(Store.history().where((x) => x['id'] != e['id']).toList());
-            Navigator.of(context).pop(true);
-          }, pad: const EdgeInsets.symmetric(vertical: 10, horizontal: 4)),
-        ),
+        if (!live)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Confirm('delete run', () {
+              Store.saveHistory(Store.history().where((x) => x['id'] != e['id']).toList());
+              Navigator.of(context).pop(true);
+            }, pad: const EdgeInsets.symmetric(vertical: 10, horizontal: 4)),
+          ),
       ],
     );
   }

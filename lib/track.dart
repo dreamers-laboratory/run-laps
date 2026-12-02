@@ -53,7 +53,7 @@ class Oval {
 
   /// The nearest point on the oval, as u.
   double uOf(double x, double y) {
-    if (y <= -h) return (st + r * math.atan2(-(y + h), x)) / perim;
+    if (y <= -h) return (st + r * math.atan2(-h - y, x)) / perim; // -h - y: never -0, which atan2 reads as -π
     if (y >= h) return (2 * st + math.pi * r + r * math.atan2(y - h, -x)) / perim;
     return x >= 0 ? (h - y) / perim : (st + math.pi * r + y + h) / perim;
   }
@@ -142,12 +142,12 @@ Geo kabsch(List<Pt> q, List<Pt> m, [List<double>? w]) {
   return Geo(c, s, bx - (c * ax - s * ay), by - (s * ax + c * ay));
 }
 
-/// Settle the fit: lay each point on its nearest spot of the oval, refit, repeat. Far points count less.
-Geo icp(List<Pt> q, Oval o, Geo g, {int iters = 8, double k = 6}) {
+/// Settle the fit: lay each point on its nearest spot of the line, refit, repeat. Far points count less.
+Geo icp(List<Pt> q, Oval o, Geo g, {int iters = 8, double k = 6, List<double>? off}) {
   for (var it = 0; it < iters; it++) {
     final m = <Pt>[], w = <double>[];
     for (final p in q) {
-      final e = g.apply(p), c = o.along(o.uOf(e.x, e.y)), d = e.dist(c);
+      final e = g.apply(p), c = lineAt(o, off, o.uOf(e.x, e.y)), d = e.dist(c);
       m.add(c);
       w.add(d <= k ? 1 : k / d);
     }
@@ -156,12 +156,12 @@ Geo icp(List<Pt> q, Oval o, Geo g, {int iters = 8, double k = 6}) {
   return g;
 }
 
-/// How far the points sit from the oval: root mean square of the closest 90%.
-double fitRms(List<Pt> q, Oval o, Geo g) {
+/// How far the points sit from the line: root mean square of the closest 90%.
+double fitRms(List<Pt> q, Oval o, Geo g, {List<double>? off}) {
   final d = [
     for (final p in q)
       () {
-        final e = g.apply(p), v = o.sd(e.x, e.y);
+        final e = g.apply(p), v = lineSd(o, off, e.x, e.y);
         return v * v;
       }(),
   ]..sort();
@@ -179,15 +179,29 @@ class Reg {
   final Geo geo;
   final int dir; // 1 counter-clockwise, -1 clockwise
   final double scale, rms, altDir, altPhase, turned, worst; // turned: radians of bend; worst: farthest point off (m)
-  Reg(this.oval, this.geo, this.dir, this.scale, this.rms, this.altDir, this.altPhase, this.turned, this.worst);
+  final List<double>? off; // the line, off the oval (a kind of track that is not an oval)
+  final double len; // a lap of the line
+  Reg(
+    this.oval,
+    this.geo,
+    this.dir,
+    this.scale,
+    this.rms,
+    this.altDir,
+    this.altPhase,
+    this.turned,
+    this.worst, {
+    this.off,
+    double? len,
+  }) : len = len ?? oval.perim;
 }
 
 const _scales = [0.6, 0.75, 0.9, 1.0, 1.15, 1.35];
 
-/// Lay the path (points with the distance run to each) onto the track base, at every place round
-/// it, both ways, and a few track sizes. A path that is only straight fits anywhere on a straight:
-/// the bend is what pins it down.
-Reg? register(List<Pt> pts, List<double> s, Oval base, {List<double> scales = _scales}) {
+/// Lay the path (points with the distance run to each) onto the track base (off metres outside it), at
+/// every place round it, both ways, and a few track sizes. A path that is only straight fits anywhere on a
+/// straight: the bend is what pins it down.
+Reg? register(List<Pt> pts, List<double> s, Oval base, {List<double> scales = _scales, List<double>? off}) {
   final n = pts.length;
   if (n < 8) return null;
   final ax = Float64List(n), ay = Float64List(n);
@@ -206,19 +220,19 @@ Reg? register(List<Pt> pts, List<double> s, Oval base, {List<double> scales = _s
     ay[i] -= cy;
     pp += ax[i] * ax[i] + ay[i] * ay[i];
   }
-  // per scale and direction: the fit at every 2 m round half the oval (the other half is the same oval turned)
+  // per scale and direction: the fit at every 2 m round half the line (the other half is the same turned round:
+  // every kind of track is)
   final fits = <(double, int, List<double>, int, double)>[]; // scale, dir, rms by place, step, metres per step
   ({double f, int dir, int k, double rms})? best, best1;
   for (final f in scales) {
-    final o = Oval(base.r * f, base.st * f);
-    final m = (o.perim / 0.5).floor();
+    final o = Oval(base.r * f, base.st * f), rg = ring(o, _scaled(off, f), 0.5);
+    final m = rg.pts.length;
     final tx = Float64List(m), ty = Float64List(m);
     for (var k = 0; k < m; k++) {
-      final p = o.along(k / m);
-      tx[k] = p.x;
-      ty[k] = p.y;
+      tx[k] = rg.pts[k].x;
+      ty[k] = rg.pts[k].y;
     }
-    final perK = m / o.perim;
+    final perK = m / rg.len;
     final idx = Float64List(n);
     for (var i = 0; i < n; i++) {
       idx[i] = (s[i] - s[0]) * perK;
@@ -249,7 +263,7 @@ Reg? register(List<Pt> pts, List<double> s, Oval base, {List<double> scales = _s
   if (best == null) return null;
   // a standard track unless another size fits clearly better
   final pick = (best1 != null && best.rms > 0.7 * best1.rms) ? best1 : best;
-  final o = Oval(base.r * pick.f, base.st * pick.f);
+  final o = Oval(base.r * pick.f, base.st * pick.f), fo = _scaled(off, pick.f), rg = ring(o, fo, 0.5);
   var altDir = double.infinity, altPhase = double.infinity;
   for (final (f, dir, arr, step, mPer) in fits) {
     if (f != pick.f) continue;
@@ -261,37 +275,41 @@ Reg? register(List<Pt> pts, List<double> s, Oval base, {List<double> scales = _s
     }
     final at = pick.k ~/ step;
     for (var j = 0; j < arr.length; j++) {
-      final gap = (j - at).abs() * mPer, circ = math.min(gap, o.perim / 2 - gap);
+      final gap = (j - at).abs() * mPer, circ = math.min(gap, rg.len / 2 - gap);
       if (circ > 12) altPhase = math.min(altPhase, arr[j]);
     }
   }
-  // the matched points, then settle the fit onto the oval itself
-  final m = (o.perim / 0.5).floor();
+  // the matched points, then settle the fit onto the line itself
+  final m = rg.pts.length;
   final model = <Pt>[];
   for (var i = 0; i < n; i++) {
-    final k = (pick.k + pick.dir * (s[i] - s[0]) * m / o.perim).round() % m;
-    model.add(o.along(k / m));
+    final k = (pick.k + pick.dir * (s[i] - s[0]) * m / rg.len).round() % m;
+    model.add(rg.pts[k]);
   }
   var g = kabsch(pts, model);
-  g = icp(pts, o, g);
+  g = icp(pts, o, g, off: fo);
   final u0 = o.uOf(g.apply(pts.first).x, g.apply(pts.first).y);
   var worst = 0.0;
   for (final p in pts) {
     final e = g.apply(p);
-    worst = math.max(worst, o.sd(e.x, e.y).abs());
+    worst = math.max(worst, lineSd(o, fo, e.x, e.y).abs());
   }
   return Reg(
     o,
     g,
     pick.dir,
     pick.f,
-    fitRms(pts, o, g),
+    fitRms(pts, o, g, off: fo),
     altDir,
     altPhase,
     o.turned(u0, pick.dir, s[n - 1] - s[0]),
     worst,
+    off: fo,
+    len: rg.len,
   );
 }
+
+List<double>? _scaled(List<double>? off, double f) => off == null || f == 1 ? off : [for (final v in off) v * f];
 
 /// The smallest of a function, by the Nelder–Mead simplex.
 List<double> nelderMead(double Function(List<double>) f, List<double> x0, List<double> step, {int iters = 400}) {
@@ -345,7 +363,7 @@ List<double> nelderMead(double Function(List<double>) f, List<double> x0, List<d
   if (q.length < 20) return null;
   final c0 = g0.centre;
   double cost(List<double> v) {
-    if (v[3] < 12 || v[3] > 90 || v[4] < 0 || v[4] > 240) return 1e18;
+    if (v[3] < 12 || v[3] > 600 || v[4] < 0 || v[4] > 1200) return 1e18; // up to a loop of 2 miles and more
     final g = Geo.centred(v[0], v[1], v[2]), o = Oval(v[3], v[4]);
     var sum = 0.0;
     for (final p in q) {
@@ -385,4 +403,155 @@ int loopDir(List<Pt> q) {
     a += q[i - 1].x * q[i].y - q[i].x * q[i - 1].y;
   }
   return a >= 0 ? 1 : -1;
+}
+
+/* ---------- a track's line: an oval, and how far outside it the line runs ---------- */
+
+/// The line round a track is an oval and how far outside it (m) the line runs, at avgBins steps round it.
+const int avgBins = 120;
+
+/// How far outside the oval (metres) the line runs at u, between its bins (null: on the oval).
+double avgAt(List<double>? a, double u) {
+  if (a == null) return 0;
+  final n = a.length, x = (((u % 1) + 1) % 1) * n - 0.5, i = x.floor(), f = x - i;
+  return a[i % n] * (1 - f) + a[(i + 1) % n] * f;
+}
+
+/// The point at u of the line off metres outside the oval.
+Pt lineAt(Oval o, List<double>? off, double u) {
+  final p = o.along(u);
+  if (off == null) return p;
+  final n = o.normalAt(u), d = avgAt(off, u);
+  return Pt(p.x - n.x * d, p.y - n.y * d); // normalAt points in
+}
+
+/// How far a point is from the line: + outside, − inside.
+double lineSd(Oval o, List<double>? off, double x, double y) =>
+    off == null ? o.sd(x, y) : o.sd(x, y) - avgAt(off, o.uOf(x, y));
+
+/// Points every step metres round the line, and a lap of it.
+({List<Pt> pts, double len}) ring(Oval o, List<double>? off, double step) {
+  if (off == null) {
+    final m = (o.perim / step).floor();
+    return (pts: [for (var k = 0; k < m; k++) o.along(k / m)], len: o.perim);
+  }
+  const n = 2400;
+  final fine = [for (var i = 0; i <= n; i++) lineAt(o, off, i / n)], cum = [0.0];
+  for (var i = 1; i <= n; i++) {
+    cum.add(cum.last + fine[i].dist(fine[i - 1]));
+  }
+  final len = cum.last, m = (len / step).floor(), pts = <Pt>[];
+  var j = 1;
+  for (var k = 0; k < m; k++) {
+    final d = k * len / m;
+    while (cum[j] < d) {
+      j++;
+    }
+    final f = (d - cum[j - 1]) / (cum[j] - cum[j - 1]), a = fine[j - 1], b = fine[j];
+    pts.add(Pt(a.x + f * (b.x - a.x), a.y + f * (b.y - a.y)));
+  }
+  return (pts: pts, len: len);
+}
+
+/* ---------- tracks as they are built ---------- */
+
+/// A kind of track, by its kerb: half of it from the foot of a straight, as pieces (metres of straight, 0)
+/// or (degrees of bend, radius); the other half is the same turned round.
+class Stock {
+  final String name;
+  final List<(double, double)> half;
+  const Stock(this.name, this.half);
+}
+
+/// The common kinds. A standard track first: the others must fit clearly better.
+const stocks = [
+  Stock('standard 400 m', [(straight, 0.0), (180.0, kerbRadius)]),
+  // World Athletics double bend: 34.000 m corners, a 51.543 m middle (a 400 m layout, Oregon Tech)
+  Stock('400 m, two-radius bends', [(79.996, 0.0), (70.0, 34.0), (40.0, 51.543), (70.0, 34.0)]),
+  Stock('400 m, square ends', [(62.0, 0.0), (90.0, 34.0), (30.0, 0.0), (90.0, 34.0)]),
+  Stock('440 yards', [(100.584, 0.0), (180.0, 31.716)]),
+  Stock('200 m indoor', [(44.983, 0.0), (180.0, 17.205)]), // World Athletics short track: bend centres 44.983 m apart
+];
+
+/// The kerb pushed out d metres, as points every 0.5 m, centred, its straights up and down the y axis.
+List<Pt> stockPath(Stock k, double d) {
+  final pts = <Pt>[const Pt(0, 0)];
+  var x = 0.0, y = 0.0, h = math.pi / 2;
+  for (var rep = 0; rep < 2; rep++) {
+    for (final (a, rad) in k.half) {
+      if (rad == 0) {
+        final n = math.max(1, (a / 0.5).ceil());
+        for (var i = 0; i < n; i++) {
+          x += math.cos(h) * a / n;
+          y += math.sin(h) * a / n;
+          pts.add(Pt(x, y));
+        }
+      } else {
+        final big = rad + d, th = a * math.pi / 180, n = math.max(1, (big * th / 0.5).ceil());
+        final cx = x - math.sin(h) * big, cy = y + math.cos(h) * big; // turning left: the centre is on the left
+        for (var i = 1; i <= n; i++) {
+          final f = h - math.pi / 2 + th * i / n;
+          x = cx + big * math.cos(f);
+          y = cy + big * math.sin(f);
+          pts.add(Pt(x, y));
+        }
+        h += th;
+      }
+    }
+  }
+  var x0 = double.infinity, x1 = -double.infinity, y0 = double.infinity, y1 = -double.infinity;
+  for (final p in pts) {
+    x0 = math.min(x0, p.x);
+    x1 = math.max(x1, p.x);
+    y0 = math.min(y0, p.y);
+    y1 = math.max(y1, p.y);
+  }
+  return [for (final p in pts) Pt(p.x - (x0 + x1) / 2, p.y - (y0 + y1) / 2)];
+}
+
+final _stockLines = <(Stock, int), ({Oval o, List<double>? off, double len})>{};
+
+/// A kind of track in your lane: an oval, how far outside it the line runs (null: on it), a lap of it.
+({Oval o, List<double>? off, double len}) stockLine(Stock k, int lane) => _stockLines.putIfAbsent((k, lane), () {
+  final d = laneRadius(lane) - kerbRadius;
+  if (k.half.length == 2 && k.half[1].$1 == 180) {
+    final o = Oval(k.half[1].$2 + d, k.half[0].$1);
+    return (o: o, off: null, len: o.perim);
+  }
+  final p = stockPath(k, d);
+  var w = 0.0, l = 0.0, len = 0.0;
+  for (var i = 0; i < p.length; i++) {
+    w = math.max(w, p[i].x.abs());
+    l = math.max(l, p[i].y.abs());
+    if (i > 0) len += p[i].dist(p[i - 1]);
+  }
+  final o = Oval(w, 2 * (l - w));
+  // along each bin's normal, out to where the line crosses it
+  final off = [
+    for (var b = 0; b < avgBins; b++)
+      () {
+        final u = (b + 0.5) / avgBins, a = o.along(u), n = o.normalAt(u);
+        var lo = -0.9 * w, hi = 40.0;
+        for (var it = 0; it < 40; it++) {
+          final t = (lo + hi) / 2;
+          if (_inside(p, Pt(a.x - n.x * t, a.y - n.y * t))) {
+            lo = t;
+          } else {
+            hi = t;
+          }
+        }
+        return (lo + hi) / 2;
+      }(),
+  ];
+  return (o: o, off: off, len: len);
+});
+
+bool _inside(List<Pt> p, Pt q) {
+  var c = false;
+  for (var i = 0, j = p.length - 1; i < p.length; j = i++) {
+    if ((p[i].y > q.y) != (p[j].y > q.y) && q.x < (p[j].x - p[i].x) * (q.y - p[i].y) / (p[j].y - p[i].y) + p[i].x) {
+      c = !c;
+    }
+  }
+  return c;
 }

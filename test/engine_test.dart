@@ -136,6 +136,49 @@ void main() {
     });
   });
 
+  test('finish goes by the last four laps, or all of them under four', () {
+    final r = Run(1, 0)..laps.addAll([100000, 220000, 340000, 460000, 580000]); // 100 s, then 120 s laps
+    expect(lapTimes(r, 600000), [100000, 120000, 120000, 120000, 120000]);
+    expect(lapTimes(r, 400000), [100000, 120000, 120000]);
+    Stats at(int el, double m) => Stats(0, el, 0, 0, m, null, null, null);
+    final perM = 120000 / r.L; // the last four laps' pace
+    expect(
+      finishMs(r, at(600000, 5 * r.L + 80), 4000, lapTimes(r, 600000)),
+      closeTo(600000 + (4000 - 5 * r.L - 80) * perM, 1),
+    );
+    final two = lapTimes(r, 300000); // 100 s and 120 s: their average
+    expect(
+      finishMs(r, at(300000, 2 * r.L + 200), 4000, two),
+      closeTo(300000 + (4000 - 2 * r.L - 200) * 110000 / r.L, 1),
+    );
+    expect(finishMs(r, at(60000, 90), 4000, const []), isNull); // too little run to say
+    expect(
+      finishMs(r, at(60000, 250), 1000, const []),
+      closeTo(60000 + 750 * 60000 / 250, 1),
+    ); // no lap yet: the whole run
+    r.offM = 30; // some of it off the track: lap times no longer cover the distance
+    expect(finishMs(r, at(600000, 2000), 4000, lapTimes(r, 600000)), closeTo(1200000, 1));
+  });
+
+  test('lap 1 is timed from when you joined the track, run totals from Start', () {
+    final r = Run(1, 0)
+      ..lapsFrom =
+          60000 // a minute to get onto the track
+      ..laps.addAll([180000, 300000]);
+    expect(lapTimes(r, 400000), [120000, 120000]);
+    expect(stats(r, 300000, Frac.zero).avgLap, 120000);
+    final e = historyEntry(r, 400000, Frac.zero, 'mile');
+    expect(
+      [e['lap0'], e['laps'], e['tail']],
+      [
+        60000,
+        [120000, 120000],
+        100000,
+      ],
+    );
+    expect(Run.fromJson(r.toJson()).lapsFrom, 60000);
+  });
+
   test('the caps are the world records run 20% faster', () {
     expect(maxMps, closeTo(12.53, 0.01)); // 100 m in 9.58 s
     expect(maxLapMps, closeTo(11.16, 0.01)); // 400 m in 43.03 s: a 400 m lap no quicker than 35.9 s

@@ -156,22 +156,25 @@ void main() {
           var out = runCourse(road, road.length, seed: seed, sigma: sg, drift: dr, acc: acc);
           expect(out.offAt.map((x) => x.$2).toList(), [true], reason: 'road seed $seed ${offs(out)}');
           note('road', out.offAt.first.$1, (metresOf(out) - out.metres) / out.metres);
-          // round a 250 x 150 m block, three times
+          // round a 250 x 150 m block, three times: off down its first side, then the loop is the track
           final block = Polyline([
             for (var i = 0; i < 3; i++) ...[const Pt(0, 0), const Pt(250, 0), const Pt(250, 150), const Pt(0, 150)],
             const Pt(0, 0),
           ]);
           out = runCourse(block, block.length, seed: seed, sigma: sg, drift: dr, acc: acc);
-          expect(out.offAt.map((x) => x.$2).toList(), [true], reason: 'block seed $seed ${offs(out)}');
+          expect(out.offAt.map((x) => x.$2).toList(), [true, false], reason: 'block seed $seed ${offs(out)}');
+          expect(out.offAt.last.$1, lessThan(900), reason: 'on again once round the block, seed $seed');
+          expect(out.r.laps, isNotEmpty, reason: 'block seed $seed');
           note('block', out.offAt.first.$1, (metresOf(out) - out.metres) / out.metres);
-          // round a park, a 100 m circle, three times: a loop, but no track
+          // round a park, a 100 m circle, three times: a loop of any size is a track
           final park = Polyline([
             for (var i = 0; i <= 360; i++)
               Pt(100 * math.cos(i * 2 * math.pi / 120) - 100, 100 * math.sin(i * 2 * math.pi / 120)),
           ]);
           out = runCourse(park, park.length, seed: seed, sigma: sg, drift: dr, acc: acc);
-          expect(out.offAt.map((x) => x.$2).toList(), [true], reason: 'park seed $seed ${offs(out)}');
-          note('park', out.offAt.first.$1, (metresOf(out) - out.metres) / out.metres);
+          expect(out.offAt.isEmpty || !out.offAt.last.$2, isTrue, reason: 'park seed $seed ${offs(out)}');
+          expect(out.r.laps.length, greaterThanOrEqualTo(2), reason: 'park seed $seed');
+          note('park', out.offAt.isEmpty ? double.nan : out.offAt.first.$1, (metresOf(out) - out.metres) / out.metres);
           // 1.5 laps, 800 m out on a road and back, 2 laps
           final uL = o.uFinish + 600 / o.perim, leave = track.at(600), e = truth.apply(leave), n = outward(o, uL);
           final outPt = truth.invert(Pt(e.x + n.x * 800, e.y + n.y * 800));
@@ -213,8 +216,14 @@ void main() {
             '${l.isEmpty ? 'never called off' : 'noticed after ${pct(l, .5).round()} m off (p95 ${pct(l, .95).round()}, ${l.length}/12 runs)'}, '
             'distance off by ${(pct(e, .5) * 100).toStringAsFixed(1)}% (p95 ${(pct(e, .95) * 100).toStringAsFixed(1)}%)',
           );
-          // a 50 m step off in rough GPS can go unnoticed: the laps still count, the 100 m detour is lost
-          expect(pct(e, .95), lessThan(k == 'fountain' ? (nn == 'rough' ? 0.09 : 0.03) : 0.03), reason: k);
+          // a 50 m step off in rough GPS can go unnoticed: the laps still count, the 100 m detour is lost;
+          // a block's square corners come out rounded in the averaged line, so its lap reads about 4% short
+          final cap = switch (k) {
+            'fountain' => nn == 'rough' ? 0.09 : 0.03,
+            'block' => 0.06,
+            _ => 0.03,
+          };
+          expect(pct(e, .95), lessThan(cap), reason: k);
         }
         // over 12 runs this is about the worst one; over 100 rough-GPS runs p50 is 185 m, p95 228 m
         expect(pct(lat['road']!, .95), lessThan(270));

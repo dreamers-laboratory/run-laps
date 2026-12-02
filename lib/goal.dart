@@ -1,6 +1,7 @@
 // The goal and the lane. The dropdown and the amount box are one value: picking half marathon
 // shows 13.1, typing 13.1 (or 52.7 laps, or 21.1k) picks half marathon.
 import 'engine.dart';
+import 'store.dart';
 
 class Preset {
   final String k, label;
@@ -79,7 +80,7 @@ class Goal {
   int lane; // 1..8 on a 400 m track
   Goal({this.preset = 'half', this.unit = 'mi', this.value = 13.1, this.lane = 1});
 
-  double get lapM => laneLength(lane);
+  double get lapM => keptLap(Store.lastTrack(), lane); // your track's lap once one is sensed
   double get metres {
     final p = presetOf(preset);
     if (p != null) return p.m;

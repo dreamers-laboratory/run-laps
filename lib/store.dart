@@ -2,6 +2,15 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// mph and miles, or km/h and km (Advanced). Speeds are kept in mph and shown in these.
+abstract final class Units {
+  static bool get km => Store.get('laps.units') == 'km';
+  static String get speed => km ? 'km/h' : 'mph';
+  static String get dist => km ? 'km' : 'mi';
+  static double get distM => km ? 1000 : 1609.344;
+  static double fromMph(num mph) => km ? mph * 1.609344 : mph.toDouble();
+}
+
 /// Settings, the run in progress and the history, kept on the phone.
 class Store {
   static SharedPreferences? _p;
@@ -56,4 +65,9 @@ class Store {
     for (final e in (get('laps.tracks') as List? ?? [])) (e as Map).cast<String, dynamic>(),
   ];
   static Future<void> saveTracks(List<Map<String, dynamic>> t) => set('laps.tracks', t);
+
+  /// The track used last.
+  static Map<String, dynamic>? lastTrack() => (tracks()..sort(byUse)).firstOrNull;
+  static int byUse(Map<String, dynamic> a, Map<String, dynamic> b) =>
+      ((b['used'] as num?) ?? 0).compareTo((a['used'] as num?) ?? 0);
 }

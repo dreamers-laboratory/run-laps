@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'engine.dart';
+import 'store.dart';
 import 'style.dart';
 
 /// The pencil hand: a smooth, slightly-off-true offset round the oval (periodic, so the line closes).
@@ -20,16 +21,28 @@ final double Function(double) _wobble = () {
   };
 }();
 
-/// The oval in pencil from u0 for len of a lap (negative: the other way).
-List<Pt> _pencil(Oval oval, double u0, double len) {
+/// The track at u: the oval moved out to the average of your laps (normalAt points in).
+Pt _on(Oval o, List<double>? avg, double u, [double nudge = 0]) {
+  final p = o.along(u), n = o.normalAt(u), d = nudge - avgAt(avg, u);
+  return Pt(p.x + n.x * d, p.y + n.y * d);
+}
+
+/// The track in pencil from u0 for len of a lap (negative: the other way).
+List<Pt> _pencil(Oval oval, double u0, double len, [List<double>? avg]) {
   final n = math.max(2, (len.abs() * 480).ceil());
   return [
     for (var i = 0; i <= n; i++)
       () {
-        final u = u0 + len * i / n, o = _wobble(u), p = oval.along(u), nn = oval.normalAt(u);
-        return Pt(p.x + nn.x * o, p.y + nn.y * o);
+        final u = u0 + len * i / n;
+        return _on(oval, avg, u, _wobble(u));
       }(),
   ];
+}
+
+/// The turn (radians, clockwise) that puts the way you run at u straight up the screen.
+double upTurn(Oval o, List<double>? avg, double u, int dir) {
+  final a = _on(o, avg, u - dir * 0.02), b = _on(o, avg, u + dir * 0.02);
+  return -math.pi / 2 - math.atan2(b.x - a.x, -(b.y - a.y)); // ground (x, y) is (-y, x) on screen
 }
 
 /// The drawing box, in metres, wide enough for lane 8 so a lane change doesn't rescale it.
@@ -39,9 +52,13 @@ const double trackAspect = _hx / _hy;
 class _Frame {
   final double s, cx, cy;
   _Frame._(this.s, this.cx, this.cy);
-  // a standard track keeps one scale for every lane; another shape fills the box
-  factory _Frame(Size size, Oval o) {
-    final hx = o.standard ? _hx : o.h + o.r + 4, hy = o.standard ? _hy : o.r + 4;
+  // a standard track keeps one scale for every lane; another shape fills the box. Turning (up) needs a
+  // circle's room.
+  factory _Frame(Size size, Oval o, [List<double>? avg, bool up = false]) {
+    final out = avg == null ? 0.0 : math.max(0.0, avg.reduce(math.max));
+    var hx = o.h + o.r + 4 + out, hy = o.r + 4 + out;
+    if (o.standard) (hx, hy) = (math.max(_hx, hx), math.max(_hy, hy));
+    if (up) hy = hx;
     return _Frame._(math.min(size.width / (2 * hx), size.height / (2 * hy)), size.width / 2, size.height / 2);
   }
   // the engine's oval stands upright; on screen it lies on its side
@@ -81,17 +98,12 @@ TextPainter _text(String t, [Color c = C.ink]) => TextPainter(
 
 bool _same(Oval a, Oval b) => a.r == b.r && a.st == b.st;
 
-void _drawOval(Canvas c, _Frame f, Oval o) =>
-    c.drawPath(_path(_pencil(o, 0, 1), f.o, close: true), _pen(C.lead.withValues(alpha: 0.85), 1));
+/// The track; faint while it is a first guess (no lap done yet).
+void _drawOval(Canvas c, _Frame f, Oval o, [List<double>? avg, bool faint = false]) =>
+    c.drawPath(_path(_pencil(o, 0, 1, avg), f.o, close: true), _pen(C.lead.withValues(alpha: faint ? 0.3 : 0.85), 1));
 
-void _drawTick(Canvas c, _Frame f, Oval o, double u, double half, double width) {
-  final m = o.along(u), n = o.normalAt(u);
-  c.drawLine(
-    f.o(Pt(m.x - n.x * half, m.y - n.y * half)),
-    f.o(Pt(m.x + n.x * half, m.y + n.y * half)),
-    _pen(C.lead, width),
-  );
-}
+void _drawTick(Canvas c, _Frame f, Oval o, double u, double half, double width, [List<double>? avg]) =>
+    c.drawLine(f.o(_on(o, avg, u, -half)), f.o(_on(o, avg, u, half)), _pen(C.lead, width));
 
 void _drawTrace(Canvas c, _Frame f, List<Pt?> pts, Rect clip) {
   if (pts.isEmpty) return;
@@ -101,23 +113,44 @@ void _drawTrace(Canvas c, _Frame f, List<Pt?> pts, Rect clip) {
   c.restore();
 }
 
-/// The live track: your lane in pencil, your real GPS path in faint grey (a step off the track shows
-/// off it, past the page edge if it goes that far), red from the start tick to the blue dot.
+/// The live track: the average of your laps in pencil (faint until lap 1 is done), your real GPS path in
+/// faint grey (a step off the track shows off it, past the page edge if it goes that far), red from the
+/// start tick to the blue dot. Direction up: turned (by `turn`) so the way you run points up.
 class TrackPainter extends CustomPainter {
   final Oval oval;
   final List<Pt?> trace; // in the oval's frame
   final double uStart, shown; // shown: how far round, 0..1, the way you run
   final int dir;
-  TrackPainter({required this.oval, required this.trace, required this.uStart, required this.shown, this.dir = 1});
+  final List<double>? avg;
+  final bool faint, up;
+  final double turn;
+  TrackPainter({
+    required this.oval,
+    required this.trace,
+    required this.uStart,
+    required this.shown,
+    this.dir = 1,
+    this.avg,
+    this.faint = false,
+    this.up = false,
+    this.turn = 0,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
-    final f = _Frame(size, oval);
+    final f = _Frame(size, oval, avg, up);
+    canvas.save();
+    if (up) {
+      canvas.translate(f.cx, f.cy);
+      canvas.rotate(turn);
+      canvas.translate(-f.cx, -f.cy);
+    }
     _drawTrace(canvas, f, trace, Rect.fromLTRB(-40, -14, size.width + 40, size.height + 14));
-    _drawOval(canvas, f, oval);
-    if (shown > 0.0005) canvas.drawPath(_path(_pencil(oval, uStart, dir * shown), f.o), _pen(C.ran, 1.6));
-    _drawTick(canvas, f, oval, uStart, 3, 0.8);
-    canvas.drawCircle(f.o(oval.along(uStart + dir * shown)), 1.6 * f.s, Paint()..color = C.you);
+    _drawOval(canvas, f, oval, avg, faint);
+    if (shown > 0.0005) canvas.drawPath(_path(_pencil(oval, uStart, dir * shown, avg), f.o), _pen(C.ran, 1.6));
+    _drawTick(canvas, f, oval, uStart, 3, 0.8, avg);
+    canvas.drawCircle(f.o(_on(oval, avg, uStart + dir * shown)), 1.6 * f.s, Paint()..color = C.you);
+    canvas.restore();
   }
 
   @override
@@ -127,6 +160,10 @@ class TrackPainter extends CustomPainter {
       old.dir != dir ||
       !identical(old.trace, trace) ||
       old.trace.length != trace.length ||
+      !identical(old.avg, avg) ||
+      old.faint != faint ||
+      old.up != up ||
+      old.turn != turn ||
       !_same(old.oval, oval);
 }
 
@@ -134,17 +171,18 @@ class TrackPainter extends CustomPainter {
 class SketchPainter extends CustomPainter {
   final Oval oval;
   final List<Pt?> pts;
-  SketchPainter(this.oval, this.pts);
+  final List<double>? avg;
+  SketchPainter(this.oval, this.pts, [this.avg]);
 
   @override
   void paint(Canvas canvas, Size size) {
-    final f = _Frame(size, oval);
+    final f = _Frame(size, oval, avg);
     _drawTrace(canvas, f, pts, Offset.zero & size);
-    _drawOval(canvas, f, oval);
+    _drawOval(canvas, f, oval, avg);
   }
 
   @override
-  bool shouldRepaint(SketchPainter old) => old.pts != pts || !_same(old.oval, oval);
+  bool shouldRepaint(SketchPainter old) => old.pts != pts || old.avg != avg || !_same(old.oval, oval);
 }
 
 /// A kept track: its shape, where you start (the tick) and which way round (the arrow).
@@ -152,20 +190,18 @@ class TrackPicture extends CustomPainter {
   final Oval oval;
   final double uStart;
   final int dir;
-  TrackPicture(this.oval, this.uStart, this.dir);
+  final List<double>? avg;
+  TrackPicture(this.oval, this.uStart, this.dir, [this.avg]);
 
   @override
   void paint(Canvas canvas, Size size) {
-    final f = _Frame(size, oval);
-    _drawOval(canvas, f, oval);
-    _drawTick(canvas, f, oval, uStart, 4, 1);
+    final f = _Frame(size, oval, avg);
+    _drawOval(canvas, f, oval, avg);
+    _drawTick(canvas, f, oval, uStart, 4, 1, avg);
     // the arrow: a short run of the way you go, on the straight next to the start
     final after = oval.along(uStart + dir * 0.06).y.abs() <= oval.h;
     final a0 = after ? 0.03 : -0.09, a1 = after ? 0.09 : -0.03;
-    final p0 = oval.along(uStart + dir * a0),
-        p1 = oval.along(uStart + dir * a1),
-        nn = oval.normalAt(uStart + dir * (a0 + a1) / 2);
-    final a = f.o(Pt(p0.x - nn.x * 9, p0.y - nn.y * 9)), b = f.o(Pt(p1.x - nn.x * 9, p1.y - nn.y * 9));
+    final a = f.o(_on(oval, avg, uStart + dir * a0, -9)), b = f.o(_on(oval, avg, uStart + dir * a1, -9));
     final paint = _pen(C.ran, 1.4);
     canvas.drawLine(a, b, paint);
     final d = b - a, ux = d.dx / d.distance, uy = d.dy / d.distance;
@@ -174,7 +210,8 @@ class TrackPicture extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(TrackPicture old) => old.uStart != uStart || old.dir != dir || !_same(old.oval, oval);
+  bool shouldRepaint(TrackPicture old) =>
+      old.uStart != uStart || old.dir != dir || old.avg != avg || !_same(old.oval, oval);
 }
 
 /* ---------- off the track: your route, long ways up, with a ruler in miles ---------- */
@@ -296,7 +333,7 @@ class RouteShape {
 const _ticks = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0];
 
 /// Your route in pencil grey, a short level line where you started, the blue dot where you are, and
-/// a small ruler in miles on its left.
+/// a small ruler in your units on its left.
 class RoutePainter extends CustomPainter {
   final RouteShape route;
   final bool dot, ruler;
@@ -312,16 +349,19 @@ class RoutePainter extends CustomPainter {
     canvas.drawLine(st.translate(-6, 0), st.translate(6, 0), _pen(C.lead, 1));
     if (dot) canvas.drawCircle(at(route.end!), 2.6, Paint()..color = C.you);
     if (!ruler) return;
-    // the longest round number of miles that fits the route's height
-    final len = _ticks.lastWhere((t) => t <= route.h / mile * 0.9, orElse: () => _ticks.first);
-    final px = len * mile * f.s;
+    // the longest round number of miles (or km) that fits the route's height
+    final unit = Units.distM;
+    final len = _ticks.lastWhere((t) => t <= route.h / unit * 0.9, orElse: () => _ticks.first);
+    final px = len * unit * f.s;
     if (px < 24) return;
     final rx = f.ox - 18, bottom = f.oy + route.h * f.s, p = _pen(C.lead, 1);
     canvas.drawLine(Offset(rx, bottom), Offset(rx, bottom - px), p);
     for (final (y, w) in [(bottom, 3.0), (bottom - px, 3.0), (bottom - px / 2, 2.0)]) {
       canvas.drawLine(Offset(rx - w, y), Offset(rx + w, y), p);
     }
-    final top = _text(len >= 1 ? '${len.toStringAsFixed(0)} mi' : '${'$len'.replaceFirst('0.', '.')} mi'),
+    final top = _text(
+          len >= 1 ? '${len.toStringAsFixed(0)} ${Units.dist}' : '${'$len'.replaceFirst('0.', '.')} ${Units.dist}',
+        ),
         zero = _text('0');
     final lx = rx - 6 - math.max(top.width, zero.width);
     top.paint(canvas, Offset(lx, bottom - px - top.height / 2));
@@ -456,12 +496,19 @@ class DashPainter extends CustomPainter {
 }
 
 /// Speed per lap: each lap's average mph as a pencil line, a faint tick up to that lap's peak, the
-/// best lap in blue and the run's peak labelled.
+/// best lap in blue and the run's peak labelled. A tapped lap (sel) gets a hairline and a ring.
 class SpeedChart extends CustomPainter {
   final List<double> avg; // mph per lap
   final List<double> peak; // mph, each lap's fastest moment (may be shorter or empty)
   final double? top;
-  SpeedChart(this.avg, this.peak, this.top);
+  final int? sel;
+  SpeedChart(this.avg, this.peak, this.top, [this.sel]);
+
+  static const left = 34.0, right = 8.0;
+
+  /// The lap nearest x in a chart this wide.
+  static int lapAt(double x, double width, int n) =>
+      n < 2 ? 0 : ((x - left) / (width - left - right) * (n - 1)).round().clamp(0, n - 1);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -469,7 +516,7 @@ class SpeedChart extends CustomPainter {
     final peaks = [for (var i = 0; i < avg.length; i++) i < peak.length && peak[i] > 0 ? peak[i] : null];
     final lo = (avg.reduce(math.min) - 0.5).floorToDouble();
     final hi = ([...avg, ...peaks.whereType<double>()].reduce(math.max) + 0.5).ceilToDouble();
-    const left = 34.0, right = 8.0, topPad = 18.0, bottom = 20.0;
+    const topPad = 18.0, bottom = 20.0;
     final w = size.width - left - right, h = size.height - topPad - bottom;
     double x(int i) => left + (avg.length == 1 ? w / 2 : w * i / (avg.length - 1));
     double y(double v) => topPad + h * (1 - (v - lo) / (hi - lo));
@@ -495,6 +542,11 @@ class SpeedChart extends CustomPainter {
       canvas.drawCircle(Offset(x(i), y(avg[i])), avg.length > 30 ? 1.2 : 1.8, Paint()..color = C.lead);
     }
     canvas.drawCircle(Offset(x(best), y(avg[best])), 3, Paint()..color = C.you);
+    final k = sel;
+    if (k != null && k < avg.length) {
+      canvas.drawLine(Offset(x(k), topPad), Offset(x(k), topPad + h), _pen(C.lead.withValues(alpha: 0.4), 1));
+      canvas.drawCircle(Offset(x(k), y(avg[k])), 4.5, _pen(C.ink, 1));
+    }
     var pi = -1;
     for (var i = 0; i < peaks.length; i++) {
       if (peaks[i] != null && (pi < 0 || peaks[i]! > peaks[pi]!)) pi = i;
@@ -511,5 +563,5 @@ class SpeedChart extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(SpeedChart old) => old.avg != avg || old.peak != peak;
+  bool shouldRepaint(SpeedChart old) => old.avg != avg || old.peak != peak || old.sel != sel;
 }
